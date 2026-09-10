@@ -1,0 +1,47 @@
+From 6bf3e6d2d26884d6c2f6eb81a66c47592e63aa31 Mon Sep 17 00:00:00 2001
+From: Haiku developers <haiku@haiku-os.org>
+Date: Wed, 9 Sep 2026 19:30:00 +0200
+Subject: Enable the wgpu Vulkan backend on Haiku
+
+Firefox already selects wgpu's Vulkan feature for non-Apple Unix targets,
+but wgpu-core's platform dependency and compile-time backend alias omit Haiku.
+Include Haiku in the Linux/Android/BSD Vulkan platform group so WebGPU can
+enumerate Haiku Vulkan ICDs.
+
+diff --git a/third_party/rust/wgpu-core/Cargo.toml b/third_party/rust/wgpu-core/Cargo.toml
+index 5e4cb07..fbce8d9 100644
+--- a/third_party/rust/wgpu-core/Cargo.toml
++++ b/third_party/rust/wgpu-core/Cargo.toml
+@@ -227,6 +227,6 @@ path = "platform-deps/wasm"
+ optional = true
+ 
+-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.wgpu-core-deps-linux-android-bsd]
++[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "haiku"))'.dependencies.wgpu-core-deps-linux-android-bsd]
+ version = "30.0.0"
+ path = "platform-deps/linux-android-bsd"
+ optional = true
+diff --git a/third_party/rust/wgpu-core/build.rs b/third_party/rust/wgpu-core/build.rs
+index b10f9a0..17ee6ba 100644
+--- a/third_party/rust/wgpu-core/build.rs
++++ b/third_party/rust/wgpu-core/build.rs
+@@ -1,6 +1,6 @@
+ fn main() {
+     cfg_aliases::cfg_aliases! {
+-        windows_linux_android: { any(windows, target_os = "linux", target_os = "android", target_os = "freebsd") },
++        windows_linux_android: { any(windows, target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "haiku") },
+         send_sync: { all(
+             feature = "std",
+             any(
+diff --git a/third_party/rust/wgpu-core-deps-linux-android-bsd/Cargo.toml b/third_party/rust/wgpu-core-deps-linux-android-bsd/Cargo.toml
+index c91014a..2d0446f 100644
+--- a/third_party/rust/wgpu-core-deps-linux-android-bsd/Cargo.toml
++++ b/third_party/rust/wgpu-core-deps-linux-android-bsd/Cargo.toml
+@@ -31,5 +31,5 @@ name = "wgpu_core_deps_linux_android_bsd"
+ path = "src/lib.rs"
+ 
+-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd"))'.dependencies.wgpu-hal]
++[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "haiku"))'.dependencies.wgpu-hal]
+ version = "30.0.0"
+ path = "../../../wgpu-hal"
+-- 
+2.54.0

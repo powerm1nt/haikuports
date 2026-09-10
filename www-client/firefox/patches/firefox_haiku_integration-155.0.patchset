@@ -1,0 +1,129 @@
+From ea86f202eba8fb4de73e0cc1b6ab3400ebaf66aa Mon Sep 17 00:00:00 2001
+From: Haiku <haiku@haiku-os.org>
+Date: Thu, 10 Sep 2026 00:10:13 +0000
+Subject: [PATCH] Haiku: hardware graphics integration (EGL probe, WebGPU, UA,
+ build fix)
+
+toolkit/xre/gfxtest/glxtest.cpp: the GPU probe runs as a separate process and,
+  when Wayland is enabled, begins with wl_display_connect(). Haiku's Wayland
+  support is an in-process shim over app_server rather than a compositor on a
+  socket, so a separate process can never connect and the call simply blocks
+  until the parent times out waiting for output. Every graphics feature was
+  then blocklisted behind FEATURE_FAILURE_GLXTEST_FAILED. EGL on Haiku takes
+  EGL_DEFAULT_DISPLAY and needs no window system, so probe it directly. With a
+  working EGL behind it the probe now reports the Iris/Intel renderer and the
+  blocklist cascade is gone: WebGL, OPENGL_COMPOSITING, MESA_THREADING,
+  CANVAS_RENDERER_THREAD and GL_NORM16_TEXTURES all become available, and WebGL
+  1 and 2 run on the GPU (4.6 Core Profile, Mesa 22.0.5).
+
+browser/app/profile/firefox.js: enable WebGPU, which the bundled wgpu Vulkan
+  backend serves through Mesa ANV. gfx.webgpu.ignore-blocklist is still needed
+  because WEBGPU is gated on the same probe; dom.webgpu.enabled because release
+  channels default it off away from Windows/macOS; dom.webgpu.allow-in-parent
+  because Haiku has no GPU process.
+
+netwerk/protocol/http/nsHttpHandler.cpp: report OSCPU as "Haiku x86_64"
+  rather than "Linux x86_64", matching the FreeBSD precedent. The platform
+  token stays X11 as upstream intends.
+
+third_party/rust/iana-time-zone-haiku/src/interface.h: build.rs names this path
+  in cargo:rerun-if-changed but the vendored copy ships only implementation.cc;
+  the missing file made cargo rebuild the crate, and the whole
+  chrono/glean/webrender/style chain, on every mach build.
+---
+ browser/app/profile/firefox.js                 | 18 ++++++++++++++++++
+ netwerk/protocol/http/nsHttpHandler.cpp        |  2 ++
+ .../rust/iana-time-zone-haiku/src/interface.h  |  7 +++++++
+ toolkit/xre/gfxtest/glxtest.cpp                | 16 ++++++++++++++++
+ 4 files changed, 43 insertions(+)
+ create mode 100644 third_party/rust/iana-time-zone-haiku/src/interface.h
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 3c859c1365..de2b514d0f 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -3729,3 +3729,21 @@ pref("distribution.mozillaonline.ignore", true);
+ #ifdef XP_MACOSX
+   pref("browser.macAppMenu.setAsDefaultShown", false);
+ #endif
++
++#ifdef XP_HAIKU
++  // --- Haiku graphics integration ---
++  // WebGPU is off by default on release channels for non-Windows/macOS; turn it
++  // on for Haiku, where the wgpu Vulkan backend (Mesa ANV / Intel) is functional.
++  pref("dom.webgpu.enabled", true);
++  // Firefox's glxtest GPU probe cannot obtain an EGL display on Haiku (Mesa's
++  // libEGL is built with the BWindow-only "haiku" platform, and the GTK front
++  // end talks to an in-process Wayland shim over app_server, so neither the
++  // Wayland nor the surfaceless EGL platform is available). A failed glxtest
++  // otherwise blocklists WebGPU. WebGPU is served by the wgpu Vulkan backend,
++  // which talks to libvulkan directly (Mesa ANV / Intel) and does not need the
++  // GL stack that glxtest probes, so the blocklist entry does not apply here.
++  pref("gfx.webgpu.ignore-blocklist", true);
++  // Haiku has no GPU process (layers.gpu-process.enabled defaults off outside
++  // Windows/macOS/Android), so the WebGPU device must run in the parent process.
++  pref("dom.webgpu.allow-in-parent", true);
++#endif
+diff --git a/netwerk/protocol/http/nsHttpHandler.cpp b/netwerk/protocol/http/nsHttpHandler.cpp
+index 0192e5f6f2..4d694b5547 100644
+--- a/netwerk/protocol/http/nsHttpHandler.cpp
++++ b/netwerk/protocol/http/nsHttpHandler.cpp
+@@ -1213,6 +1213,8 @@ void nsHttpHandler::InitUserAgentComponents() {
+   mOscpu.AssignLiteral("Linux armv81");
+ #elif defined(XP_IOS)
+   mOscpu.AssignLiteral("iPhone");
++#elif defined(XP_HAIKU)
++  mOscpu.AssignLiteral("Haiku x86_64");
+ #else
+   mOscpu.AssignLiteral("Linux x86_64");
+ #endif
+diff --git a/third_party/rust/iana-time-zone-haiku/src/interface.h b/third_party/rust/iana-time-zone-haiku/src/interface.h
+new file mode 100644
+index 0000000000..e15dea1d5a
+--- /dev/null
++++ b/third_party/rust/iana-time-zone-haiku/src/interface.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include <cstddef>
++
++extern "C" {
++size_t iana_time_zone_haiku_get_tz(char *buf, size_t buf_size);
++}
+diff --git a/toolkit/xre/gfxtest/glxtest.cpp b/toolkit/xre/gfxtest/glxtest.cpp
+index 17709c0e9a..93266e65aa 100644
+--- a/toolkit/xre/gfxtest/glxtest.cpp
++++ b/toolkit/xre/gfxtest/glxtest.cpp
+@@ -1063,6 +1063,21 @@ int childgltest(bool aWayland) {
+   // Get a list of all GPUs from the PCI bus.
+   get_pci_status();
+ 
++#if defined(__HAIKU__)
++  // Haiku has no X11, and its Wayland support is an in-process shim over
++  // app_server rather than a compositor listening on a socket, so this
++  // separate probe process can never connect to it -- wl_display_connect()
++  // simply blocks until the parent gives up waiting for our output. EGL on
++  // Haiku takes EGL_DEFAULT_DISPLAY and needs no window system at all, so ask
++  // it directly.
++  (void)aWayland;
++  if (get_egl_status(/* EGL_DEFAULT_DISPLAY */ (EGLNativeDisplayType) nullptr,
++                     /* aLoadModifiers */ false)) {
++    record_value("TEST_TYPE\nEGL\n");
++  } else {
++    record_error("EGL test failed");
++  }
++#else
+ #ifdef MOZ_WAYLAND
+   if (aWayland) {
+     wayland_egltest();
+@@ -1076,6 +1091,7 @@ int childgltest(bool aWayland) {
+     }
+   }
+ #endif
++#endif  // __HAIKU__
+   // Finally write buffered data to the pipe.
+   record_flush();
+ 
+-- 
+2.54.0
+
