@@ -152,7 +152,7 @@ BUILD()
 
 	./mach python build/gn_processor.py dom/media/webrtc/third_party_build/gn-configs/webrtc.json
 
-	./mach build -j2
+	./mach build $jobArgs
 
 	cd tools/haiku-launcher
 	gcc -o "Firefox Browser" launcher.cpp -lbe
