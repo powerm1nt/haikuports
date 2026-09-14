@@ -15,13 +15,15 @@ Key features:
 HOMEPAGE="https://www.firefox.com/"
 COPYRIGHT="1995-2026 Mozilla Developers and Contributors"
 LICENSE="MPL v2.0"
-REVISION="1"
+REVISION="2"
 SOURCE_URI="https://ftp.mozilla.org/pub/firefox/releases/${portVersion}/source/firefox-${portVersion}.source.tar.xz"
 CHECKSUM_SHA256="c57fd59835f8c5b9c7f68bead2782238c11d8626b57509cc809915b0b4d70dfb"
 SOURCE_DIR="firefox-$portVersion"
 PATCHES="
 	firefox-$portVersion.patchset
+	firefox_webgpu_vulkan-$portVersion.patchset
 	firefox_launcher-$portVersion.patchset
+	firefox_haiku_integration-$portVersion.patchset
 	"
 
 ADDITIONAL_FILES="
@@ -61,6 +63,7 @@ REQUIRES="
 	lib:libpango_1.0
 	lib:libpangocairo_1.0
 	lib:libpng16
+	lib:libvulkan
 	lib:libvpx
 	lib:libwebp
 	lib:libzstd
@@ -83,6 +86,7 @@ BUILD_REQUIRES="
 	devel:libnspr4
 	devel:libnss3
 	devel:libpng16
+	devel:libvulkan
 	devel:libvpx >= 8
 	devel:libwebp
 	devel:libzstd
@@ -148,7 +152,7 @@ BUILD()
 
 	./mach python build/gn_processor.py dom/media/webrtc/third_party_build/gn-configs/webrtc.json
 
-	./mach build -j2
+	./mach build $jobArgs
 
 	cd tools/haiku-launcher
 	gcc -o "Firefox Browser" launcher.cpp -lbe

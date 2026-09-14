@@ -3104,3 +3104,558 @@ index 2e03cef..fe46b1d 100644
 -- 
 2.37.3
 
+From 0eac5303318add21e7d8612ec1aa6f4016c9970b Mon Sep 17 00:00:00 2001
+From: Emi <emi@nuka.works>
+Date: Fri, 11 Sep 2026 20:23:59 +0200
+Subject: [PATCH 1/2] haiku: Provide the GLFW 3.4 entry points LWJGL 3.3
+ requires
+
+LWJGL resolves every GLFW function it binds when its GLFW class loads, and
+fails outright if any is missing. LWJGL 3.3 binds glfwGetPlatform,
+glfwPlatformSupported and glfwInitAllocator from GLFW 3.4, so against this
+3.3 port nothing built on it -- Minecraft included -- could open a window.
+
+glfwGetPlatform reports a Haiku platform value outside the sequential
+upstream range; callers treat it as an unknown platform. glfwInitAllocator
+is accepted and ignored, which is safe because no memory GLFW allocates is
+ever freed by the caller.
+---
+ src/CMakeLists.txt |  2 +-
+ src/haiku_glfw34.c | 47 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+ create mode 100644 src/haiku_glfw34.c
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 9ff9b28..4593863 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -69,7 +69,7 @@ elseif (_GLFW_HAIKU)
+                      haiku_platform_view.h posix_time.h posix_thread.h haiku_context.h)
+     set(glfw_SOURCES ${common_SOURCES} haiku_init.cpp haiku_monitor.cpp haiku_window.cpp
+                      haiku_platform_window.cpp haiku_platform_view.cpp haiku_joystick.cpp posix_time.c
+-                     posix_thread.c haiku_context.cpp)
++                     posix_thread.c haiku_context.cpp haiku_glfw34.c)
+ elseif (_GLFW_OSMESA)
+     set(glfw_HEADERS ${common_HEADERS} null_platform.h null_joystick.h
+                      posix_time.h posix_thread.h osmesa_context.h)
+diff --git a/src/haiku_glfw34.c b/src/haiku_glfw34.c
+new file mode 100644
+index 0000000..d2c70f5
+--- /dev/null
++++ b/src/haiku_glfw34.c
+@@ -0,0 +1,47 @@
++//========================================================================
++// GLFW 3.3 Haiku - www.glfw.org
++//------------------------------------------------------------------------
++//
++// GLFW 3.4 entry points that LWJGL 3.3 binds unconditionally.
++//
++// LWJGL resolves every GLFW function it knows about when its GLFW class is
++// loaded, and gives up entirely if any one of them is missing. Its bindings
++// include these three from GLFW 3.4, which this 3.3 port predates, so without
++// them nothing built on LWJGL 3.3 can open a window at all. Each follows the
++// 3.4 API as closely as a single-platform 3.3 library can.
++//
++//========================================================================
++
++#include "internal.h"
++
++// Not an upstream value: GLFW 3.4 defines no Haiku platform. It sits well clear
++// of the sequential GLFW_PLATFORM_* values (0x00060001 onwards), so it cannot
++// be mistaken for a platform GLFW assigns later. Callers that do not recognise
++// it must already treat it as unknown, as they would any platform newer than
++// themselves; Minecraft, for one, names it "unknown" and skips the window icon.
++#define GLFW_PLATFORM_HAIKU 0x00060100
++
++typedef struct GLFWallocator GLFWallocator;
++
++// The platform in use. As in 3.4 this needs GLFW to be initialised, and
++// answers zero with GLFW_NOT_INITIALIZED otherwise.
++GLFWAPI int glfwGetPlatform(void)
++{
++    _GLFW_REQUIRE_INIT_OR_RETURN(0);
++    return GLFW_PLATFORM_HAIKU;
++}
++
++// Whether a platform is built in. This library has exactly one; unlike 3.4 it
++// has no null platform either, so it reports only its own as supported.
++GLFWAPI int glfwPlatformSupported(int platform)
++{
++    return platform == GLFW_PLATFORM_HAIKU ? GLFW_TRUE : GLFW_FALSE;
++}
++
++// Accepted and ignored. This port allocates with malloc and frees everything it
++// allocates itself; no memory crosses into the caller for the caller to free,
++// so a custom allocator going unused is never observable as a mismatch.
++GLFWAPI void glfwInitAllocator(const GLFWallocator* allocator)
++{
++    (void) allocator;
++}
+-- 
+2.55.0
+
+
+From d6e2aa4cafee01578a3e9b2d61cbf1088f156295 Mon Sep 17 00:00:00 2001
+From: Emi <emi@nuka.works>
+Date: Fri, 11 Sep 2026 20:42:10 +0200
+Subject: [PATCH 2/2] haiku: Render OpenGL through the OpenGL Kit instead of
+ OSMesa
+
+Native OpenGL contexts were OSMesa contexts rendering into a bitmap the
+window then drew, so every GLFW application on Haiku rendered in software
+no matter what graphics driver the system had. Create them with a
+BGLView instead: the OpenGL Kit picks the best renderer available, which
+is the GPU when there is a driver for it and a software renderer
+otherwise. OSMesa stays available for applications that ask for it by
+name with GLFW_OSMESA_CONTEXT_API.
+
+The GL view takes pointer input the same way the platform view does, and
+the window now points its cursor and mouse mode at whichever view is
+receiving input, so relative mouse mode keeps working for GL windows.
+The framebuffer size of a GL window is its content size rather than the
+size of a bitmap it no longer uses.
+---
+ src/haiku_context.cpp         | 125 ++++++++++++++++++++++++++++++++++
+ src/haiku_init.cpp            |   2 +-
+ src/haiku_platform.h          |  10 ++-
+ src/haiku_platform_view.cpp   |  54 +++++++++++----
+ src/haiku_platform_view.h     |  25 +++++++
+ src/haiku_platform_window.cpp |  11 +--
+ src/haiku_platform_window.h   |   7 ++
+ src/haiku_window.cpp          |  21 +++++-
+ 8 files changed, 234 insertions(+), 21 deletions(-)
+
+diff --git a/src/haiku_context.cpp b/src/haiku_context.cpp
+index dc04e51..5a6da65 100644
+--- a/src/haiku_context.cpp
++++ b/src/haiku_context.cpp
+@@ -271,6 +271,131 @@ GLFWbool _glfwCreateContextOSMesa(_GLFWwindow* window,
+ #undef setAttrib
+ 
+ 
++//////////////////////////////////////////////////////////////////////////
++//////                   OpenGL Kit (BGLView) API                   //////
++//////////////////////////////////////////////////////////////////////////
++
++// A context made through the OpenGL Kit belongs to a BGLView, and is current
++// on a thread from LockGL until UnlockGL. GLFW only asks the previous context
++// to let go when switching between context APIs, so between two windows of
++// this kind the previous view has to be released here. A context that is
++// already current is left alone: locking it again would take two unlocks to
++// release.
++static void makeContextCurrentBGL(_GLFWwindow* window)
++{
++    _GLFWwindow* previous = (_GLFWwindow*) _glfwPlatformGetTls(&_glfw.contextSlot);
++
++    if (previous != window)
++    {
++        if (previous && previous->context.bglView)
++            ((BGLView*) previous->context.bglView)->UnlockGL();
++        if (window)
++            ((BGLView*) window->context.bglView)->LockGL();
++    }
++
++    _glfwPlatformSetTls(&_glfw.contextSlot, window);
++}
++
++static void swapBuffersBGL(_GLFWwindow* window)
++{
++    // The Kit waits for the vertical retrace or does not; it has no interval
++    // longer than one frame, so any positive interval means waiting.
++    ((BGLView*) window->context.bglView)->SwapBuffers(window->context.bglInterval > 0);
++}
++
++static void swapIntervalBGL(int interval)
++{
++    _GLFWwindow* window = (_GLFWwindow*) _glfwPlatformGetTls(&_glfw.contextSlot);
++    if (window)
++        window->context.bglInterval = interval;
++}
++
++static int extensionSupportedBGL(const char* extension)
++{
++    // Only platform context extensions, the WGL_ and GLX_ kind, are asked
++    // about here, and the Kit has none; OpenGL extensions are answered by the
++    // context itself.
++    return GLFW_FALSE;
++}
++
++static GLFWglproc getProcAddressBGL(const char* procname)
++{
++    _GLFWwindow* window = (_GLFWwindow*) _glfwPlatformGetTls(&_glfw.contextSlot);
++    if (!window || !window->context.bglView)
++        return NULL;
++    return (GLFWglproc) ((BGLView*) window->context.bglView)->GetGLProcAddress(procname);
++}
++
++static void destroyContextBGL(_GLFWwindow* window)
++{
++    // The view is a child of the window and goes when the window does, which
++    // GLFW does straight after destroying the context.
++    window->context.bglView = NULL;
++}
++
++int _glfwCreateContextBGL(_GLFWwindow* window,
++                          const _GLFWctxconfig* ctxconfig,
++                          const _GLFWfbconfig* fbconfig)
++{
++    if (ctxconfig->client != GLFW_OPENGL_API)
++    {
++        _glfwInputError(GLFW_API_UNAVAILABLE,
++                        "Haiku: The OpenGL Kit provides only desktop OpenGL");
++        return GLFW_FALSE;
++    }
++    if (ctxconfig->share)
++    {
++        // Each BGLView owns its context outright; there is no way to make one
++        // share objects with another's.
++        _glfwInputError(GLFW_API_UNAVAILABLE,
++                        "Haiku: OpenGL Kit contexts cannot share objects");
++        return GLFW_FALSE;
++    }
++
++    ulong options = BGL_RGB;
++    if (fbconfig->doublebuffer)
++        options |= BGL_DOUBLE;
++    if (fbconfig->alphaBits > 0)
++        options |= BGL_ALPHA;
++    if (fbconfig->depthBits > 0)
++        options |= BGL_DEPTH;
++    if (fbconfig->stencilBits > 0)
++        options |= BGL_STENCIL;
++    if (fbconfig->accumRedBits + fbconfig->accumGreenBits
++            + fbconfig->accumBlueBits + fbconfig->accumAlphaBits > 0)
++        options |= BGL_ACCUM;
++
++    HaikuPlatformWindow* platformWindow = PLATFORM_WINDOW(window);
++    if (!platformWindow->Lock())
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "Haiku: Failed to lock the window");
++        return GLFW_FALSE;
++    }
++
++    // The platform view stays, for the bitmap machinery the rest of the
++    // backend is built around, but hidden: drawing and pointer input go to
++    // the GL view, which the window already shows if it is visible.
++    HaikuPlatformView* platformView = platformWindow->View();
++    HaikuGLView* view = new HaikuGLView(platformView->Frame(), window, options);
++    platformView->Hide();
++    platformWindow->AddChild(view);
++    platformWindow->SetInputView(view);
++    platformWindow->Unlock();
++
++    window->context.bglView = view;
++    window->context.bglInterval = 0;
++
++    window->context.makeCurrent = makeContextCurrentBGL;
++    window->context.swapBuffers = swapBuffersBGL;
++    window->context.swapInterval = swapIntervalBGL;
++    window->context.extensionSupported = extensionSupportedBGL;
++    window->context.getProcAddress = getProcAddressBGL;
++    window->context.destroy = destroyContextBGL;
++
++    return GLFW_TRUE;
++}
++
++
+ //////////////////////////////////////////////////////////////////////////
+ //////                        GLFW native API                       //////
+ //////////////////////////////////////////////////////////////////////////
+diff --git a/src/haiku_init.cpp b/src/haiku_init.cpp
+index 9d4303b..ee75180 100644
+--- a/src/haiku_init.cpp
++++ b/src/haiku_init.cpp
+@@ -215,5 +215,5 @@ void _glfwPlatformTerminate(void)
+ 
+ const char* _glfwPlatformGetVersionString(void)
+ {
+-    return _GLFW_VERSION_NUMBER " Haiku OSMesa";
++    return _GLFW_VERSION_NUMBER " Haiku BGL OSMesa";
+ }
+diff --git a/src/haiku_platform.h b/src/haiku_platform.h
+index 4d62ce6..abb4917 100644
+--- a/src/haiku_platform.h
++++ b/src/haiku_platform.h
+@@ -27,7 +27,9 @@
+ #define _GLFW_PLATFORM_LIBRARY_WINDOW_STATE  _GLFWlibraryHaiku haiku
+ #define _GLFW_PLATFORM_CURSOR_STATE          _GLFWcursorHaiku  haiku
+ 
+-#define _GLFW_PLATFORM_CONTEXT_STATE         struct { int dummyContext; }
++// A context created through the OpenGL Kit: the BGLView that owns it (a C
++// header cannot name the class) and the swap interval SwapBuffers is given.
++#define _GLFW_PLATFORM_CONTEXT_STATE         struct { void* bglView; int bglInterval; }
+ #define _GLFW_PLATFORM_MONITOR_STATE         struct { int dummyMonitor; }
+ #define _GLFW_PLATFORM_LIBRARY_CONTEXT_STATE struct { int dummyLibraryContext; }
+ #define _GLFW_EGL_CONTEXT_STATE              struct { int dummyEGLContext; }
+@@ -42,6 +44,12 @@
+ #define _glfw_dlclose(handle) dlclose(handle)
+ #define _glfw_dlsym(handle, name) dlsym(handle, name)
+ 
++// Creates an OpenGL context through the OpenGL Kit (see haiku_context.cpp)
++//
++int _glfwCreateContextBGL(_GLFWwindow* window,
++                          const _GLFWctxconfig* ctxconfig,
++                          const _GLFWfbconfig* fbconfig);
++
+ // Haiku-specific per-window data
+ //
+ typedef struct _GLFWwindowHaiku
+diff --git a/src/haiku_platform_view.cpp b/src/haiku_platform_view.cpp
+index 2c7e127..6855272 100644
+--- a/src/haiku_platform_view.cpp
++++ b/src/haiku_platform_view.cpp
+@@ -68,8 +68,8 @@ HaikuPlatformView::~HaikuPlatformView()
+ {
+ }
+ 
+-void 
+-HaikuPlatformView::MessageReceived(BMessage *message)
++bool
++_glfwHaikuForwardPointer(BView* view, _GLFWwindow* window, BMessage* message)
+ {
+ 	BMessageQueue *queue = (BMessageQueue*)(_glfw.haiku.messageQueue);
+ 
+@@ -77,33 +77,49 @@ HaikuPlatformView::MessageReceived(BMessage *message)
+ 	{
+ 		case B_MOUSE_DOWN:
+ 		{
+-			SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
++			view->SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+ 			BMessage *msg = new BMessage(*message);
+ 			msg->AddPointer("window", (void*)window);
+ 			queue->AddMessage(msg);
+-			return;
++			return true;
+ 		}
+ 		case B_MOUSE_UP:
+ 		{
+ 			BPoint where;
+ 			uint32 buttons;
+-			GetMouse(&where, &buttons);
++			view->GetMouse(&where, &buttons);
+ 			BMessage *msg = new BMessage(*message);
+ 			msg->AddPointer("window", (void*)window);
+ 			msg->AddInt32("buttons", buttons);
+ 			queue->AddMessage(msg);
+-			return;
++			return true;
+ 		}
+ 		case B_MOUSE_MOVED:
+ 		{
+ 			BMessage *msg = new BMessage(*message);
+ 			msg->AddPointer("window", (void*)window);
+ 			queue->AddMessage(msg);
+-			return;
++			return true;
+ 		}
+ 		default:
+-			break;
++			return false;
+ 	}
++}
++
++void
++_glfwHaikuSetMouseMode(BView* view, int32 mode)
++{
++	if (mode == MOUSE_MODE_RELATIVE)
++		view->SetEventMask(B_POINTER_EVENTS | B_KEYBOARD_EVENTS, B_NO_POINTER_HISTORY);
++	else
++		view->SetEventMask(0, 0);
++}
++
++void 
++HaikuPlatformView::MessageReceived(BMessage *message)
++{
++	if (_glfwHaikuForwardPointer(this, window, message))
++		return;
+ 	BView::MessageReceived(message);
+ }
+ 
+@@ -130,11 +146,7 @@ void
+ HaikuPlatformView::SetMouseMode(int32 mode)
+ {
+ 	mouseMode = mode;
+-
+-	if (mouseMode == MOUSE_MODE_RELATIVE)
+-		SetEventMask(B_POINTER_EVENTS | B_KEYBOARD_EVENTS, B_NO_POINTER_HISTORY);
+-	else
+-		SetEventMask(0, 0);
++	_glfwHaikuSetMouseMode(this, mode);
+ }
+ 
+ void 
+@@ -170,3 +182,19 @@ HaikuPlatformView::ResizeBitmap(int width, int height)
+ 	 	UnlockLooper();
+ 	}
+ }
++
++
++HaikuGLView::HaikuGLView(BRect frame, _GLFWwindow* win, ulong options) :
++	BGLView(frame, "HaikuGLView", B_FOLLOW_ALL,
++		B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE, options),
++	window(win)
++{
++}
++
++void
++HaikuGLView::MessageReceived(BMessage *message)
++{
++	if (_glfwHaikuForwardPointer(this, window, message))
++		return;
++	BGLView::MessageReceived(message);
++}
+diff --git a/src/haiku_platform_view.h b/src/haiku_platform_view.h
+index f95f5b7..0f04676 100644
+--- a/src/haiku_platform_view.h
++++ b/src/haiku_platform_view.h
+@@ -38,10 +38,20 @@ extern "C" {
+ #include <MessageQueue.h>
+ #include <game/WindowScreen.h>
+ #include <private/shared/AutoDeleter.h>
++#include <GLView.h>
+ 
+ #define MOUSE_MODE_NORMAL	0
+ #define MOUSE_MODE_RELATIVE	1
+ 
++// Queue a pointer message for GLFW on behalf of window, from whichever view the
++// pointer is over. Returns false for anything that is not a pointer message.
++bool _glfwHaikuForwardPointer(BView* view, _GLFWwindow* window, BMessage* message);
++
++// Switch a view between normal and relative mouse delivery. In relative mode
++// the view keeps receiving pointer events after the pointer leaves it, which is
++// what a captured cursor -- a first-person camera, say -- depends on.
++void _glfwHaikuSetMouseMode(BView* view, int32 mode);
++
+ class BitmapHook {
+ public:
+ 	virtual ~BitmapHook() {};
+@@ -103,4 +113,19 @@ class HaikuPlatformView : public BView
+ 		int32				mouseMode;
+ };
+ 
++// The view of a window with an OpenGL context. It renders through the OpenGL
++// Kit, which picks the best renderer available -- hardware when the system has
++// a driver for it -- where HaikuPlatformView only ever shows a bitmap rendered
++// in software. It takes the window's pointer input the same way.
++class HaikuGLView : public BGLView
++{
++ public:
++		HaikuGLView(BRect frame, _GLFWwindow* win, ulong options);
++
++		virtual void		MessageReceived(BMessage *message);
++
++ private:
++		_GLFWwindow*		window;
++};
++
+ #endif //_HAIKU_PLATFORM_VIEW_H
+diff --git a/src/haiku_platform_window.cpp b/src/haiku_platform_window.cpp
+index a4f233e..5d5e5f4 100644
+--- a/src/haiku_platform_window.cpp
++++ b/src/haiku_platform_window.cpp
+@@ -40,6 +40,7 @@ HaikuPlatformWindow::HaikuPlatformWindow(BRect frame, const char* title, window_
+ 
+ 	fView = new HaikuPlatformView(Bounds(), window->haiku.width, window->haiku.height, window);
+ 	AddChild(fView);
++	fInputView = fView;
+ }
+ 
+ 
+@@ -65,29 +66,29 @@ HaikuPlatformWindow::MessageReceived(BMessage *message)
+ 	{
+ 		case kShowCursor:
+ 		{
+-			fView->SetViewCursor(cursorStd);
++			fInputView->SetViewCursor(cursorStd);
+ 			break;
+ 		}
+ 		case kHideCursor:
+ 		{
+-			fView->SetViewCursor(cursorEmpty);
++			fInputView->SetViewCursor(cursorEmpty);
+ 			break;
+ 		}
+ 		case kSetCursor:
+ 		{
+ 			BCursor *cursor = (BCursor*)(message->GetPointer("cursor"));
+ 			if (cursor)
+-				fView->SetViewCursor(cursor);
++				fInputView->SetViewCursor(cursor);
+ 			break;
+ 		}
+ 		case kMouseModeNormal:
+ 		{
+-			fView->SetMouseMode(MOUSE_MODE_NORMAL);
++			_glfwHaikuSetMouseMode(fInputView, MOUSE_MODE_NORMAL);
+ 			break;
+ 		}
+ 		case kMouseModeRelative:
+ 		{
+-			fView->SetMouseMode(MOUSE_MODE_RELATIVE);
++			_glfwHaikuSetMouseMode(fInputView, MOUSE_MODE_RELATIVE);
+ 			break;
+ 		}
+ 		case B_UNMAPPED_KEY_UP:
+diff --git a/src/haiku_platform_window.h b/src/haiku_platform_window.h
+index d9732e8..2aeb7fa 100644
+--- a/src/haiku_platform_window.h
++++ b/src/haiku_platform_window.h
+@@ -55,9 +55,16 @@ class HaikuPlatformWindow : public BWindow {
+ 
+ 		HaikuPlatformView*	View(void) { return fView; }
+ 
++		// The view pointer input arrives at: the GL view once a window has an
++		// OpenGL context, the platform view otherwise. The cursor and the
++		// mouse mode belong to whichever view that is.
++		void				SetInputView(BView* view) { fInputView = view; }
++		BView*				InputView(void) { return fInputView; }
++
+ 	private:
+ 		_GLFWwindow* window;
+ 		HaikuPlatformView *fView;
++		BView *fInputView;
+ 		BCursor *cursorEmpty;
+ 		BCursor *cursorStd;
+ };
+diff --git a/src/haiku_window.cpp b/src/haiku_window.cpp
+index fe46b1d..c23a342 100644
+--- a/src/haiku_window.cpp
++++ b/src/haiku_window.cpp
+@@ -182,7 +182,14 @@ int _glfwPlatformCreateWindow(_GLFWwindow* window,
+ 
+     if (ctxconfig->client != GLFW_NO_API)
+     {
+-        if (ctxconfig->source == GLFW_OSMESA_CONTEXT_API || ctxconfig->source == GLFW_NATIVE_CONTEXT_API)
++        if (ctxconfig->source == GLFW_NATIVE_CONTEXT_API)
++        {
++            // Through the OpenGL Kit, which uses the GPU when the system has
++            // a driver for it and a software renderer when it does not.
++            if (!_glfwCreateContextBGL(window, ctxconfig, fbconfig))
++                return GLFW_FALSE;
++        }
++        else if (ctxconfig->source == GLFW_OSMESA_CONTEXT_API)
+         {
+             if (!_glfwInitOSMesa())
+                 return GLFW_FALSE;
+@@ -271,6 +278,18 @@ void _glfwPlatformSetWindowAspectRatio(_GLFWwindow* window, int n, int d)
+ 
+ void _glfwPlatformGetFramebufferSize(_GLFWwindow* window, int* width, int* height)
+ {
++    // A GL view's framebuffer is the window content itself. The platform
++    // view's bitmap is only resized on the OSMesa swap path, so it would
++    // report the size the window was created at.
++    if (window->context.bglView)
++    {
++        if (width)
++            *width = window->haiku.width;
++        if (height)
++            *height = window->haiku.height;
++        return;
++    }
++
+     if (width)
+         *width = PLATFORM_VIEW(window)->Width();
+     if (height)
+-- 
+2.55.0
+

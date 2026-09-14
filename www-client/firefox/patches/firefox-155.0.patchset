@@ -8,6 +8,7 @@ Based on patches sourced from https://github.com/kenz-gelsoft/gecko-dev/
 -   Enabled building for Haiku.
 -   Implemented the cubeb audio backend for MediaKit (input and output).
 -   Implemented native notifications.
+-   Enhanced cubeb audio backend with Bluetooth audio device enumeration, routing, and change notifications.
 -   Fixed build with WebRTC enabled.
 -   Implemented WebRTC modules for desktop capture and video capture.
 -   Made additional modifications for Haiku compatibility.
@@ -845,7 +846,7 @@ new file mode 100644
 index 0000000..e8e0fda
 --- /dev/null
 +++ b/media/libcubeb/src/cubeb_haiku.cpp
-@@ -0,0 +1,1574 @@
+@@ -0,0 +1,1923 @@
 +/*
 + * Copyright © 2024-2026 Gerasim Troeglazov
 + *
@@ -867,11 +868,15 @@ index 0000000..e8e0fda
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
++#include <string>
++#include <vector>
 +
 +// Workaround for gcc_hidden.h hack of libxul.so
 +#pragma GCC visibility push(default)
 +
 +#include <app/Application.h>
++#include <app/Looper.h>
++#include <app/Messenger.h>
 +#include <app/Roster.h>
 +#include <kernel/OS.h>
 +#include <media/MediaAddOn.h>
@@ -1338,6 +1343,13 @@ index 0000000..e8e0fda
 +                                   cubeb_device_collection * collection);
 +static int haiku_device_collection_destroy(cubeb * context,
 +                                           cubeb_device_collection * collection);
++static int haiku_stream_register_device_changed_callback(
++    cubeb_stream * stream,
++    cubeb_device_changed_callback device_changed_callback);
++static int haiku_register_device_collection_changed(
++    cubeb * context, cubeb_device_type devtype,
++    cubeb_device_collection_changed_callback collection_changed_callback,
++    void * user_ptr);
 +
 +static struct cubeb_ops const cubeb_haiku_ops = {
 +    .init = haiku_init,
@@ -1361,8 +1373,8 @@ index 0000000..e8e0fda
 +    .stream_set_input_mute = NULL,
 +    .stream_set_input_processing_params = NULL,
 +    .stream_device_destroy = NULL,
-+    .stream_register_device_changed_callback = NULL,
-+    .register_device_collection_changed = NULL,
++    .stream_register_device_changed_callback = haiku_stream_register_device_changed_callback,
++    .register_device_collection_changed = haiku_register_device_collection_changed,
 +};
 +
 +static void * input_thread_func(void * user_data);
@@ -1412,13 +1424,124 @@ index 0000000..e8e0fda
 +  std::atomic<bool> input_thread_created;
 +
 +  char stream_name[256];
++  char target_output_device[256];
++  cubeb_device_changed_callback device_changed_callback;
++
++  void notify_device_changed()
++  {
++    cubeb_device_changed_callback cb = nullptr;
++    void * uptr = nullptr;
++    pthread_mutex_lock(&mutex);
++    cb = device_changed_callback;
++    uptr = user_ptr;
++    pthread_mutex_unlock(&mutex);
++    if (cb) {
++      cb(uptr);
++    }
++  }
 +};
++
++class MediaWatcher;
 +
 +struct cubeb {
 +  struct cubeb_ops const * ops;
 +  pthread_mutex_t mutex;
 +  char context_name[256];
++
++  cubeb_device_collection_changed_callback collection_changed_callback;
++  void * collection_changed_user_ptr;
++  cubeb_device_type collection_changed_devtype;
++
++  MediaWatcher * media_watcher;
++  std::vector<cubeb_stream *> active_streams;
++  std::vector<std::string> cached_device_names;
++
++  void notify_device_changed();
 +};
++
++class MediaWatcher : public BLooper {
++public:
++  MediaWatcher(cubeb * context)
++      : BLooper("CubebMediaWatcher"), mContext(context), mWatching(false)
++  {
++    Run();
++  }
++
++  virtual ~MediaWatcher()
++  {
++    Stop();
++  }
++
++  status_t Start()
++  {
++    if (mWatching)
++      return B_OK;
++    BMediaRoster * roster = BMediaRoster::CurrentRoster();
++    if (!roster) {
++      status_t status = B_OK;
++      roster = BMediaRoster::Roster(&status);
++      if (!roster || status != B_OK)
++        return B_ERROR;
++    }
++    BMessenger msgr(this);
++    status_t status = roster->StartWatching(msgr);
++    if (status == B_OK)
++      mWatching = true;
++    return status;
++  }
++
++  void Stop()
++  {
++    if (!mWatching)
++      return;
++    BMediaRoster * roster = BMediaRoster::CurrentRoster();
++    if (roster) {
++      BMessenger msgr(this);
++      roster->StopWatching(msgr);
++    }
++    mWatching = false;
++  }
++
++  virtual void MessageReceived(BMessage * msg) override
++  {
++    switch (msg->what) {
++    case B_MEDIA_DEFAULT_CHANGED:
++    case B_MEDIA_NODE_CREATED:
++    case B_MEDIA_NODE_DELETED:
++    case B_MEDIA_FLAVORS_CHANGED:
++      if (mContext)
++        mContext->notify_device_changed();
++      break;
++    default:
++      BLooper::MessageReceived(msg);
++      break;
++    }
++  }
++
++private:
++  cubeb * mContext;
++  bool mWatching;
++};
++
++void cubeb::notify_device_changed()
++{
++  cubeb_device_collection_changed_callback cb = nullptr;
++  void * uptr = nullptr;
++  std::vector<cubeb_stream *> streams_copy;
++
++  pthread_mutex_lock(&mutex);
++  cb = collection_changed_callback;
++  uptr = collection_changed_user_ptr;
++  streams_copy = active_streams;
++  pthread_mutex_unlock(&mutex);
++
++  if (cb) {
++    cb(this, uptr);
++  }
++  for (cubeb_stream * stm : streams_copy) {
++    stm->notify_device_changed();
++  }
++}
 +
 +// AudioCapture Callback (Input)
 +static void
@@ -1699,6 +1822,15 @@ index 0000000..e8e0fda
 +  if (!context)
 +    return;
 +
++  pthread_mutex_lock(&context->mutex);
++  if (context->media_watcher) {
++    context->media_watcher->Stop();
++    if (context->media_watcher->Lock())
++      context->media_watcher->Quit();
++    context->media_watcher = nullptr;
++  }
++  pthread_mutex_unlock(&context->mutex);
++
 +  pthread_mutex_destroy(&context->mutex);
 +  free(context);
 +}
@@ -1759,8 +1891,6 @@ index 0000000..e8e0fda
 +    if (output_stream_params->rate == 0 || output_stream_params->channels == 0 ||
 +        output_stream_params->channels > MAX_CHANNELS)
 +      return CUBEB_ERROR_INVALID_PARAMETER;
-+    if (output_device != NULL && output_device != HAIKU_DEFAULT_OUT_ID)
-+      return CUBEB_ERROR_DEVICE_UNAVAILABLE;
 +    if (output_stream_params->prefs & CUBEB_STREAM_PREF_LOOPBACK)
 +      return CUBEB_ERROR_NOT_SUPPORTED;
 +  }
@@ -1806,6 +1936,14 @@ index 0000000..e8e0fda
 +  stm->input_thread_created.store(false);
 +  stm->input_thread_running.store(false);
 +
++  if (output_device != NULL && output_device != HAIKU_DEFAULT_OUT_ID) {
++    snprintf(stm->target_output_device, sizeof(stm->target_output_device), "%s",
++             (const char *)output_device);
++  } else {
++    stm->target_output_device[0] = '\0';
++  }
++  stm->device_changed_callback = nullptr;
++
 +  pthread_mutex_lock(&context->mutex);
 +  if (stream_name && strcmp(stream_name, "AudioStream") != 0 &&
 +      strcmp(stream_name, "cubeb") != 0 && strlen(stream_name) > 0) {
@@ -1814,6 +1952,7 @@ index 0000000..e8e0fda
 +    snprintf(stm->stream_name, sizeof(stm->stream_name), "%s",
 +             context->context_name);
 +  }
++  context->active_streams.push_back(stm);
 +  pthread_mutex_unlock(&context->mutex);
 +
 +  if (pthread_mutex_init(&stm->mutex, NULL) != 0) {
@@ -2055,6 +2194,13 @@ index 0000000..e8e0fda
 +
 +  haiku_stream_stop_internal(stm, false);
 +
++  if (stm->context) {
++    pthread_mutex_lock(&stm->context->mutex);
++    auto & streams = stm->context->active_streams;
++    streams.erase(std::remove(streams.begin(), streams.end(), stm), streams.end());
++    pthread_mutex_unlock(&stm->context->mutex);
++  }
++
 +  pthread_mutex_lock(&stm->mutex);
 +
 +  if (stm->resampler) {
@@ -2174,9 +2320,64 @@ index 0000000..e8e0fda
 +
 +  if (rc == CUBEB_OK && stm->output_params.rate > 0) {
 +    if (!stm->sound_player) {
-+      stm->sound_player =
-+          new BSoundPlayer(&stm->output_format_haiku, stm->stream_name,
-+                           haiku_audio_output_callback, nullptr, stm);
++      if (stm->target_output_device[0] != '\0') {
++        BMediaRoster * roster = BMediaRoster::CurrentRoster();
++        if (!roster) {
++          status_t status = B_OK;
++          roster = BMediaRoster::Roster(&status);
++        }
++        if (roster) {
++          media_node targetNode = media_node::null;
++          live_node_info liveNodes[32];
++          int32 liveCount = 32;
++          media_format fmt;
++          memset(&fmt, 0, sizeof(fmt));
++          fmt.type = B_MEDIA_RAW_AUDIO;
++          if (roster->GetLiveNodes(liveNodes, &liveCount, &fmt, NULL, NULL,
++                                   B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) == B_OK) {
++            for (int32 i = 0; i < liveCount; i++) {
++              if (strcmp(liveNodes[i].name, stm->target_output_device) == 0) {
++                targetNode = liveNodes[i].node;
++                break;
++              }
++            }
++          }
++          if (targetNode == media_node::null) {
++            dormant_node_info dni[32];
++            int32 dniCount = 32;
++            if (roster->GetDormantNodes(dni, &dniCount, &fmt, NULL, NULL,
++                                        B_PHYSICAL_OUTPUT) == B_OK) {
++              for (int32 i = 0; i < dniCount; i++) {
++                if (strcmp(dni[i].name, stm->target_output_device) == 0) {
++                  roster->InstantiateDormantNode(dni[i], &targetNode, B_FLAVOR_IS_GLOBAL);
++                  break;
++                }
++              }
++            }
++          }
++          if (targetNode != media_node::null) {
++            media_input freeInput;
++            int32 inputCount = 0;
++            if (roster->GetFreeInputsFor(targetNode, &freeInput, 1, &inputCount) == B_OK && inputCount > 0) {
++              media_multi_audio_format multiFormat;
++              memset(&multiFormat, 0, sizeof(multiFormat));
++              multiFormat.format = stm->output_format_haiku.format;
++              multiFormat.frame_rate = stm->output_format_haiku.frame_rate;
++              multiFormat.channel_count = stm->output_format_haiku.channel_count;
++              multiFormat.byte_order = stm->output_format_haiku.byte_order;
++              multiFormat.buffer_size = stm->output_format_haiku.buffer_size;
++              stm->sound_player = new BSoundPlayer(targetNode, &multiFormat, stm->stream_name,
++                                                   &freeInput, haiku_audio_output_callback, nullptr, stm);
++            }
++          }
++        }
++      }
++
++      if (!stm->sound_player) {
++        stm->sound_player =
++            new BSoundPlayer(&stm->output_format_haiku, stm->stream_name,
++                             haiku_audio_output_callback, nullptr, stm);
++      }
 +      if (!stm->sound_player || stm->sound_player->InitCheck() != B_OK) {
 +        delete stm->sound_player;
 +        stm->sound_player = nullptr;
@@ -2299,28 +2500,38 @@ index 0000000..e8e0fda
 +
 +  static cubeb_device output_device_info;
 +  static cubeb_device input_device_info;
-+  static bool static_devices_initialized = false;
-+
-+  if (!static_devices_initialized) {
-+    output_device_info.output_name = (char *)HAIKU_DEFAULT_OUT;
-+    output_device_info.input_name = NULL;
-+    input_device_info.input_name = (char *)HAIKU_DEFAULT_IN;
-+    input_device_info.output_name = NULL;
-+    static_devices_initialized = true;
-+  }
 +
 +  pthread_mutex_lock(&stm->mutex);
 +  bool has_output = (stm->output_params.rate > 0);
 +  bool has_input = stm->input_enabled;
-+  pthread_mutex_unlock(&stm->mutex);
 +
 +  if (has_output) {
++    static char active_output_name[B_MEDIA_NAME_LENGTH] = "";
++    if (stm->target_output_device[0] != '\0') {
++      strlcpy(active_output_name, stm->target_output_device, sizeof(active_output_name));
++    } else {
++      BMediaRoster * roster = BMediaRoster::CurrentRoster();
++      media_node defaultNode;
++      int32 outputID = 0;
++      BString nodeName;
++      if (roster && roster->GetAudioOutput(&defaultNode, &outputID, &nodeName) == B_OK) {
++        strlcpy(active_output_name, nodeName.String(), sizeof(active_output_name));
++      } else {
++        strlcpy(active_output_name, HAIKU_DEFAULT_OUT, sizeof(active_output_name));
++      }
++    }
++    output_device_info.output_name = active_output_name;
++    output_device_info.input_name = NULL;
 +    *device = &output_device_info;
 +  } else if (has_input) {
++    input_device_info.input_name = (char *)HAIKU_DEFAULT_IN;
++    input_device_info.output_name = NULL;
 +    *device = &input_device_info;
 +  } else {
++    pthread_mutex_unlock(&stm->mutex);
 +    return CUBEB_ERROR;
 +  }
++  pthread_mutex_unlock(&stm->mutex);
 +
 +  return CUBEB_OK;
 +}
@@ -2334,73 +2545,144 @@ index 0000000..e8e0fda
 +
 +  collection->device = NULL;
 +  collection->count = 0;
-+  int device_count = 0;
 +
-+  if (type & CUBEB_DEVICE_TYPE_OUTPUT)
-+    device_count++;
++  BMediaRoster * roster = BMediaRoster::CurrentRoster();
++  if (!roster) {
++    status_t status = B_OK;
++    roster = BMediaRoster::Roster(&status);
++  }
 +
-+  if (type & CUBEB_DEVICE_TYPE_INPUT)
-+    device_count++;
++  std::vector<cubeb_device_info> dev_list;
 +
-+  if (device_count == 0)
-+    return CUBEB_OK;
-+
-+  cubeb_device_info * devices =
-+      (cubeb_device_info *)calloc(device_count, sizeof(cubeb_device_info));
-+  if (!devices)
-+    return CUBEB_ERROR;
-+
-+  uint32_t rate;
++  uint32_t rate = 48000;
 +  haiku_get_preferred_sample_rate(context, &rate);
 +
-+  uint32_t latency;
++  uint32_t latency = 512;
 +  haiku_get_min_latency(context, {}, &latency);
 +
-+  int current_index = 0;
-+
 +  if (type & CUBEB_DEVICE_TYPE_OUTPUT) {
-+    cubeb_device_info * cur = &devices[current_index++];
-+    cur->devid = HAIKU_DEFAULT_OUT_ID;
-+    cur->device_id = HAIKU_DEFAULT_OUT;
-+    cur->friendly_name = HAIKU_DEFAULT_OUT;
-+    cur->group_id = HAIKU_DEFAULT_OUT;
-+    cur->vendor_name = "MediaKit";
-+    cur->type = CUBEB_DEVICE_TYPE_OUTPUT;
-+    cur->state = CUBEB_DEVICE_STATE_ENABLED;
-+    cur->preferred = CUBEB_DEVICE_PREF_ALL;
-+    cur->format = CUBEB_DEVICE_FMT_F32NE;
-+    cur->default_format = CUBEB_DEVICE_FMT_F32NE;
-+    cur->max_channels = MAX_CHANNELS;
-+    cur->min_rate = rate;
-+    cur->max_rate = rate;
-+    cur->default_rate = rate;
-+    cur->latency_lo = latency;
-+    cur->latency_hi = latency * 4;
-+    collection->count++;
++    cubeb_device_info def_out;
++    memset(&def_out, 0, sizeof(def_out));
++    def_out.devid = HAIKU_DEFAULT_OUT_ID;
++    def_out.device_id = HAIKU_DEFAULT_OUT;
++    def_out.friendly_name = HAIKU_DEFAULT_OUT;
++    def_out.group_id = HAIKU_DEFAULT_OUT;
++    def_out.vendor_name = "MediaKit";
++    def_out.type = CUBEB_DEVICE_TYPE_OUTPUT;
++    def_out.state = CUBEB_DEVICE_STATE_ENABLED;
++    def_out.preferred = CUBEB_DEVICE_PREF_ALL;
++    def_out.format = CUBEB_DEVICE_FMT_F32NE;
++    def_out.default_format = CUBEB_DEVICE_FMT_F32NE;
++    def_out.max_channels = MAX_CHANNELS;
++    def_out.min_rate = rate;
++    def_out.max_rate = rate;
++    def_out.default_rate = rate;
++    def_out.latency_lo = latency;
++    def_out.latency_hi = latency * 4;
++    dev_list.push_back(def_out);
++
++    if (roster) {
++      std::vector<std::string> output_names;
++      media_format fmt;
++      memset(&fmt, 0, sizeof(fmt));
++      fmt.type = B_MEDIA_RAW_AUDIO;
++
++      live_node_info liveNodes[32];
++      int32 liveCount = 32;
++      if (roster->GetLiveNodes(liveNodes, &liveCount, &fmt, NULL, NULL,
++                               B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) == B_OK) {
++        for (int32 i = 0; i < liveCount; i++) {
++          if (liveNodes[i].name[0] != '\0' &&
++              std::find(output_names.begin(), output_names.end(), liveNodes[i].name) == output_names.end()) {
++            output_names.push_back(liveNodes[i].name);
++          }
++        }
++      }
++
++      dormant_node_info dni[32];
++      int32 dniCount = 32;
++      if (roster->GetDormantNodes(dni, &dniCount, &fmt, NULL, NULL,
++                                  B_PHYSICAL_OUTPUT) == B_OK) {
++        for (int32 i = 0; i < dniCount; i++) {
++          if (dni[i].name[0] != '\0' &&
++              std::find(output_names.begin(), output_names.end(), dni[i].name) == output_names.end()) {
++            output_names.push_back(dni[i].name);
++          }
++        }
++      }
++
++      for (const auto & name : output_names) {
++        pthread_mutex_lock(&context->mutex);
++        context->cached_device_names.push_back(name);
++        const char * permanent_name = context->cached_device_names.back().c_str();
++        pthread_mutex_unlock(&context->mutex);
++
++        cubeb_device_info dev;
++        memset(&dev, 0, sizeof(dev));
++        dev.devid = (cubeb_devid)permanent_name;
++        dev.device_id = strdup(permanent_name);
++        dev.friendly_name = strdup(permanent_name);
++        dev.group_id = strdup(permanent_name);
++        dev.vendor_name = (name.find("Bluetooth") != std::string::npos) ? strdup("Bluetooth") : strdup("MediaKit");
++        dev.type = CUBEB_DEVICE_TYPE_OUTPUT;
++        dev.state = CUBEB_DEVICE_STATE_ENABLED;
++        dev.preferred = CUBEB_DEVICE_PREF_NONE;
++        dev.format = CUBEB_DEVICE_FMT_F32NE;
++        dev.default_format = CUBEB_DEVICE_FMT_F32NE;
++        dev.max_channels = MAX_CHANNELS;
++        dev.min_rate = rate;
++        dev.max_rate = rate;
++        dev.default_rate = rate;
++        dev.latency_lo = latency;
++        dev.latency_hi = latency * 4;
++        dev_list.push_back(dev);
++      }
++    }
 +  }
 +
 +  if (type & CUBEB_DEVICE_TYPE_INPUT) {
-+    cubeb_device_info * cur = &devices[current_index++];
-+    cur->devid = HAIKU_DEFAULT_IN_ID;
-+    cur->device_id = HAIKU_DEFAULT_IN;
-+    cur->friendly_name = HAIKU_DEFAULT_IN;
-+    cur->group_id = HAIKU_DEFAULT_IN;
-+    cur->vendor_name = "MediaKit";
-+    cur->type = CUBEB_DEVICE_TYPE_INPUT;
-+    cur->state = CUBEB_DEVICE_STATE_ENABLED;
-+    cur->preferred = CUBEB_DEVICE_PREF_ALL;
-+    cur->format = CUBEB_DEVICE_FMT_F32NE;
-+    cur->default_format = CUBEB_DEVICE_FMT_F32NE;
-+    cur->max_channels = MAX_CHANNELS;
-+    cur->min_rate = rate;
-+    cur->max_rate = rate;
-+    cur->default_rate = rate;
-+    cur->latency_lo = latency;
-+    cur->latency_hi = latency * 4;
-+    collection->count++;
++    cubeb_device_info def_in;
++    memset(&def_in, 0, sizeof(def_in));
++    def_in.devid = HAIKU_DEFAULT_IN_ID;
++    def_in.device_id = HAIKU_DEFAULT_IN;
++    def_in.friendly_name = HAIKU_DEFAULT_IN;
++    def_in.group_id = HAIKU_DEFAULT_IN;
++    def_in.vendor_name = "MediaKit";
++    def_in.type = CUBEB_DEVICE_TYPE_INPUT;
++    def_in.state = CUBEB_DEVICE_STATE_ENABLED;
++    def_in.preferred = CUBEB_DEVICE_PREF_ALL;
++    def_in.format = CUBEB_DEVICE_FMT_F32NE;
++    def_in.default_format = CUBEB_DEVICE_FMT_F32NE;
++    def_in.max_channels = MAX_CHANNELS;
++    def_in.min_rate = rate;
++    def_in.max_rate = rate;
++    def_in.default_rate = rate;
++    def_in.latency_lo = latency;
++    def_in.latency_hi = latency * 4;
++    dev_list.push_back(def_in);
 +  }
 +
-+  collection->device = devices;
++  if (dev_list.empty())
++    return CUBEB_OK;
++
++  collection->count = dev_list.size();
++  collection->device = (cubeb_device_info *)calloc(collection->count, sizeof(cubeb_device_info));
++  if (!collection->device) {
++    for (const auto & d : dev_list) {
++      if (d.device_id != HAIKU_DEFAULT_OUT && d.device_id != HAIKU_DEFAULT_IN) {
++        free((void *)d.device_id);
++        free((void *)d.friendly_name);
++        free((void *)d.group_id);
++        free((void *)d.vendor_name);
++      }
++    }
++    collection->count = 0;
++    return CUBEB_ERROR;
++  }
++
++  for (size_t i = 0; i < dev_list.size(); i++) {
++    collection->device[i] = dev_list[i];
++  }
 +
 +  return CUBEB_OK;
 +}
@@ -2413,10 +2695,78 @@ index 0000000..e8e0fda
 +    return CUBEB_ERROR_INVALID_PARAMETER;
 +
 +  if (collection->device) {
++    for (size_t i = 0; i < collection->count; i++) {
++      if (collection->device[i].device_id &&
++          collection->device[i].device_id != HAIKU_DEFAULT_OUT &&
++          collection->device[i].device_id != HAIKU_DEFAULT_IN) {
++        free((void *)collection->device[i].device_id);
++      }
++      if (collection->device[i].friendly_name &&
++          collection->device[i].friendly_name != HAIKU_DEFAULT_OUT &&
++          collection->device[i].friendly_name != HAIKU_DEFAULT_IN) {
++        free((void *)collection->device[i].friendly_name);
++      }
++      if (collection->device[i].group_id &&
++          collection->device[i].group_id != HAIKU_DEFAULT_OUT &&
++          collection->device[i].group_id != HAIKU_DEFAULT_IN) {
++        free((void *)collection->device[i].group_id);
++      }
++      if (collection->device[i].vendor_name &&
++          strcmp(collection->device[i].vendor_name, "MediaKit") != 0) {
++        free((void *)collection->device[i].vendor_name);
++      }
++    }
 +    free(collection->device);
 +    collection->device = NULL;
 +    collection->count = 0;
 +  }
++
++  return CUBEB_OK;
++}
++
++static int
++haiku_stream_register_device_changed_callback(
++    cubeb_stream * stream,
++    cubeb_device_changed_callback device_changed_callback)
++{
++  if (!stream)
++    return CUBEB_ERROR_INVALID_PARAMETER;
++
++  pthread_mutex_lock(&stream->mutex);
++  stream->device_changed_callback = device_changed_callback;
++  pthread_mutex_unlock(&stream->mutex);
++
++  return CUBEB_OK;
++}
++
++static int
++haiku_register_device_collection_changed(
++    cubeb * context, cubeb_device_type devtype,
++    cubeb_device_collection_changed_callback collection_changed_callback,
++    void * user_ptr)
++{
++  if (!context)
++    return CUBEB_ERROR_INVALID_PARAMETER;
++
++  pthread_mutex_lock(&context->mutex);
++  context->collection_changed_callback = collection_changed_callback;
++  context->collection_changed_user_ptr = user_ptr;
++  context->collection_changed_devtype = devtype;
++
++  if (collection_changed_callback != NULL) {
++    if (!context->media_watcher) {
++      context->media_watcher = new MediaWatcher(context);
++      context->media_watcher->Start();
++    }
++  } else {
++    if (context->media_watcher) {
++      context->media_watcher->Stop();
++      if (context->media_watcher->Lock())
++        context->media_watcher->Quit();
++      context->media_watcher = nullptr;
++    }
++  }
++  pthread_mutex_unlock(&context->mutex);
 +
 +  return CUBEB_OK;
 +}
