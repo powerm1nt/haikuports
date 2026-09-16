@@ -22,7 +22,7 @@ ARCHITECTURES="all !x86_gcc2"
 SECONDARY_ARCHITECTURES="x86"
 
 PROVIDES="
-	nodejs20$secondaryArchSuffix = $portVersion
+	nodejs24$secondaryArchSuffix = $portVersion
 	cmd:corepack = $portVersion compat >= 24
 	cmd:node = $portVersion compat >= 24
 	"

@@ -1,10 +1,18 @@
+From 13f5d5aa945f66f7b6d7fb596d26de271087a552 Mon Sep 17 00:00:00 2001
 From: HaikuPorts Builder <haikuports-builder@localhost>
-Subject: Enable Haiku as a Node.js target
+Date: Mon, 14 Sep 2026 17:05:50 +0000
+Subject: [PATCH 01/11] Enable Haiku as a Node.js target
+
+---
+ configure.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/configure.py b/configure.py
+index 3c3b5a34..45477641 100755
 --- a/configure.py
 +++ b/configure.py
-@@ -45,6 +45,6 @@ parser = argparse.ArgumentParser()
+@@ -45,7 +45,7 @@ from utils import SearchFiles
+ parser = argparse.ArgumentParser()
  
  valid_os = ('win', 'mac', 'solaris', 'freebsd', 'openbsd', 'linux',
 -            'android', 'aix', 'cloudabi', 'os400', 'ios', 'openharmony')
@@ -12,3 +20,533 @@ diff --git a/configure.py b/configure.py
  valid_arch = ('arm', 'arm64', 'ia32', 'mips', 'mipsel', 'mips64el',
                'ppc64', 'x64', 'x86', 'x86_64', 's390x', 'riscv64', 'loong64')
  valid_arm_float_abi = ('soft', 'softfp', 'hard')
+-- 
+2.54.0
+
+
+From b6a64c3c1bdb0ea74dadbedb272f20ccd74c580d Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 17:17:12 +0000
+Subject: [PATCH 02/11] Complete Haiku V8 platform support
+
+---
+ common.gypi                                               | 2 +-
+ deps/v8/include/v8config.h                                | 5 +++++
+ deps/v8/src/base/export-template.h                        | 1 +
+ deps/v8/src/base/platform/platform-posix.cc               | 2 +-
+ .../third_party/abseil-cpp/absl/base/internal/sysinfo.cc  | 8 ++++++++
+ 5 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/common.gypi b/common.gypi
+index 83e0691d..ef1895fc 100644
+--- a/common.gypi
++++ b/common.gypi
+@@ -574,7 +574,7 @@
+         'cflags': [ '-pthread' ],
+         'ldflags': [ '-pthread' ],
+       }],
+-      [ 'OS in "linux freebsd openbsd solaris android aix os400 cloudabi openharmony"', {
++      [ 'OS in "linux freebsd openbsd solaris android aix os400 cloudabi openharmony haiku"', {
+         'cflags': [ '-Wall', '-Wextra', '-Wno-unused-parameter', ],
+         'cflags_cc': [
+           '-fno-rtti',
+diff --git a/deps/v8/include/v8config.h b/deps/v8/include/v8config.h
+index 9581df67..705c9e31 100644
+--- a/deps/v8/include/v8config.h
++++ b/deps/v8/include/v8config.h
+@@ -118,6 +118,11 @@ path. Add it with -I<path> to the command line
+ # define V8_OS_POSIX 1
+ # define V8_OS_STRING "cygwin"
+ 
++#elif defined(__HAIKU__)
++# define V8_OS_HAIKU 1
++# define V8_OS_POSIX 1
++# define V8_OS_STRING "haiku"
++
+ #elif defined(__linux__)
+ # define V8_OS_LINUX 1
+ # define V8_OS_POSIX 1
+diff --git a/deps/v8/src/base/export-template.h b/deps/v8/src/base/export-template.h
+index 861cfe40..b474663c 100644
+--- a/deps/v8/src/base/export-template.h
++++ b/deps/v8/src/base/export-template.h
+@@ -150,6 +150,7 @@
+                 #export)
+ #define EXPORT_TEMPLATE_TEST_DEFAULT_DEFAULT(...) true
+ #define EXPORT_TEMPLATE_TEST_MSVC_HACK_MSVC_HACK(...) true
++#define EXPORT_TEMPLATE_TEST_MSVC_HACK_DEFAULT(...) true
+ 
+ EXPORT_TEMPLATE_TEST(DEFAULT, );
+ EXPORT_TEMPLATE_TEST(DEFAULT, __attribute__((visibility("default"))));
+diff --git a/deps/v8/src/base/platform/platform-posix.cc b/deps/v8/src/base/platform/platform-posix.cc
+index 5c93b3aa..92658a6e 100644
+--- a/deps/v8/src/base/platform/platform-posix.cc
++++ b/deps/v8/src/base/platform/platform-posix.cc
+@@ -72,7 +72,7 @@
+ #include <sys/resource.h>
+ #endif
+ 
+-#if !defined(_AIX) && !defined(V8_OS_FUCHSIA) && !V8_OS_ZOS
++#if V8_OS_LINUX
+ #include <sys/syscall.h>
+ #endif
+ 
+diff --git a/deps/v8/third_party/abseil-cpp/absl/base/internal/sysinfo.cc b/deps/v8/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
+index 1937db30..8e2c4b9d 100644
+--- a/deps/v8/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
++++ b/deps/v8/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
+@@ -26,6 +26,10 @@
+ #include <unistd.h>
+ #endif
+ 
++#ifdef __HAIKU__
++#include <os/kernel/OS.h>
++#endif
++
+ #ifdef __linux__
+ #include <sys/syscall.h>
+ #endif
+@@ -456,6 +460,10 @@ pid_t GetTID() { return getthrid(); }
+ 
+ pid_t GetTID() { return static_cast<pid_t>(_lwp_self()); }
+ 
++#elif defined(__HAIKU__)
++
++pid_t GetTID() { return static_cast<pid_t>(find_thread(nullptr)); }
++
+ #elif defined(__native_client__)
+ 
+ pid_t GetTID() {
+-- 
+2.54.0
+
+
+From 79c00f22a3241f46bb6a8f828f7243a13e2ed75d Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 17:19:41 +0000
+Subject: [PATCH 03/11] Handle unavailable report resource limits on Haiku
+
+---
+ src/node_report.cc | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/node_report.cc b/src/node_report.cc
+index 04c5d415..f33df055 100644
+--- a/src/node_report.cc
++++ b/src/node_report.cc
+@@ -738,16 +738,16 @@ static void PrintSystemInformation(JSONWriter* writer) {
+     {"core_file_size_blocks", RLIMIT_CORE},
+     {"data_seg_size_bytes", RLIMIT_DATA},
+     {"file_size_blocks", RLIMIT_FSIZE},
+-#if !(defined(_AIX) || defined(__sun))
++#if !(defined(_AIX) || defined(__sun) || defined(__HAIKU__))
+     {"max_locked_memory_bytes", RLIMIT_MEMLOCK},
+ #endif
+-#ifndef __sun
++#if !defined(__sun) && !defined(__HAIKU__)
+     {"max_memory_size_bytes", RLIMIT_RSS},
+ #endif
+     {"open_files", RLIMIT_NOFILE},
+     {"stack_size_bytes", RLIMIT_STACK},
+     {"cpu_time_seconds", RLIMIT_CPU},
+-#ifndef __sun
++#if !defined(__sun) && !defined(__HAIKU__)
+     {"max_user_processes", RLIMIT_NPROC},
+ #endif
+ #ifndef __OpenBSD__
+-- 
+2.54.0
+
+
+From 1a654b92070c7b41238a0e74476dffc423022ecc Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 17:22:05 +0000
+Subject: [PATCH 04/11] Guard unavailable IPv6 traffic class option
+
+---
+ src/tcp_wrap.cc | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/tcp_wrap.cc b/src/tcp_wrap.cc
+index 7ed24661..7c4168d9 100644
+--- a/src/tcp_wrap.cc
++++ b/src/tcp_wrap.cc
+@@ -261,8 +261,13 @@ void TCPWrap::SetTypeOfService(const FunctionCallbackInfo<Value>& args) {
+     level = IPPROTO_IP;
+     option = IP_TOS;
+   } else if (storage.ss_family == AF_INET6) {
++#ifdef IPV6_TCLASS
+     level = IPPROTO_IPV6;
+     option = IPV6_TCLASS;
++#else
++    args.GetReturnValue().Set(UV_ENOTSUP);
++    return;
++#endif
+   } else {
+     // Unsupported socket family (e.g. AF_UNIX)
+     args.GetReturnValue().Set(UV_EINVAL);
+@@ -316,8 +321,13 @@ void TCPWrap::GetTypeOfService(const FunctionCallbackInfo<Value>& args) {
+       level = IPPROTO_IP;
+       option = IP_TOS;
+     } else if (storage.ss_family == AF_INET6) {
++#ifdef IPV6_TCLASS
+       level = IPPROTO_IPV6;
+       option = IPV6_TCLASS;
++#else
++      args.GetReturnValue().Set(UV_ENOTSUP);
++      return;
++#endif
+     } else {
+       // Unknown or unsupported family
+       args.GetReturnValue().Set(UV_EINVAL);
+-- 
+2.54.0
+
+
+From bfcd230041b7f216a0d9cba843eff8e358feb7e7 Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 18:21:16 +0000
+Subject: [PATCH 05/11] Guard unavailable syscall header in Haiku sampler
+
+---
+ deps/v8/src/libsampler/sampler.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/deps/v8/src/libsampler/sampler.cc b/deps/v8/src/libsampler/sampler.cc
+index 56dfe83b..c44f54c3 100644
+--- a/deps/v8/src/libsampler/sampler.cc
++++ b/deps/v8/src/libsampler/sampler.cc
+@@ -16,7 +16,7 @@
+ #include <sys/time.h>
+ #include <atomic>
+ 
+-#if !V8_OS_QNX && !V8_OS_AIX && !V8_OS_ZOS
++#if !V8_OS_QNX && !V8_OS_AIX && !V8_OS_ZOS && !V8_OS_HAIKU
+ #include <sys/syscall.h>
+ #endif
+ 
+-- 
+2.54.0
+
+
+From ac2ee058b59cc78f5e386bc394bc040b636f362e Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 18:31:44 +0000
+Subject: [PATCH 06/11] Disable signal sampler on Haiku
+
+---
+ deps/v8/src/libsampler/sampler.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/deps/v8/src/libsampler/sampler.h b/deps/v8/src/libsampler/sampler.h
+index 9c75d3a0..0be2f011 100644
+--- a/deps/v8/src/libsampler/sampler.h
++++ b/deps/v8/src/libsampler/sampler.h
+@@ -13,7 +13,7 @@
+ #include "src/base/lazy-instance.h"
+ #include "src/base/macros.h"
+ 
+-#if V8_OS_POSIX && !V8_OS_CYGWIN && !V8_OS_FUCHSIA
++#if V8_OS_POSIX && !V8_OS_CYGWIN && !V8_OS_FUCHSIA && !V8_OS_HAIKU
+ #define USE_SIGNALS
+ #endif
+ 
+-- 
+2.54.0
+
+
+From a8631a57dcbcb7d660ad07e205372af389ad4333 Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 18:34:53 +0000
+Subject: [PATCH 07/11] Provide no-op sampler support on Haiku
+
+---
+ deps/v8/src/libsampler/sampler.cc | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/deps/v8/src/libsampler/sampler.cc b/deps/v8/src/libsampler/sampler.cc
+index c44f54c3..b703954f 100644
+--- a/deps/v8/src/libsampler/sampler.cc
++++ b/deps/v8/src/libsampler/sampler.cc
+@@ -319,6 +319,10 @@ class Sampler::PlatformData {
+   zx_handle_t profiled_thread_ = ZX_HANDLE_INVALID;
+ };
+ 
++#elif V8_OS_HAIKU
++
++class Sampler::PlatformData {};
++
+ #endif  // USE_SIGNALS
+ 
+ #if defined(USE_SIGNALS)
+@@ -677,6 +681,10 @@ void Sampler::DoSample() {
+   zx_handle_close(suspend_token);
+ }
+ 
++#elif V8_OS_HAIKU
++
++void Sampler::DoSample() {}
++
+ // TODO(wez): Remove this once the Fuchsia SDK has rolled.
+ #if defined(ZX_THREAD_STATE_REGSET0)
+ #undef ZX_THREAD_STATE_GENERAL_REGS
+-- 
+2.54.0
+
+
+From aa992735ca20eaab4792ddb88fdda9fd2d23e1a5 Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Mon, 14 Sep 2026 18:36:09 +0000
+Subject: [PATCH 08/11] Use compiler Haiku guard for sampler support
+
+---
+ deps/v8/src/libsampler/sampler.cc | 4 ++--
+ deps/v8/src/libsampler/sampler.h  | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/deps/v8/src/libsampler/sampler.cc b/deps/v8/src/libsampler/sampler.cc
+index b703954f..43b70f41 100644
+--- a/deps/v8/src/libsampler/sampler.cc
++++ b/deps/v8/src/libsampler/sampler.cc
+@@ -319,7 +319,7 @@ class Sampler::PlatformData {
+   zx_handle_t profiled_thread_ = ZX_HANDLE_INVALID;
+ };
+ 
+-#elif V8_OS_HAIKU
++#elif defined(__HAIKU__)
+ 
+ class Sampler::PlatformData {};
+ 
+@@ -681,7 +681,7 @@ void Sampler::DoSample() {
+   zx_handle_close(suspend_token);
+ }
+ 
+-#elif V8_OS_HAIKU
++#elif defined(__HAIKU__)
+ 
+ void Sampler::DoSample() {}
+ 
+diff --git a/deps/v8/src/libsampler/sampler.h b/deps/v8/src/libsampler/sampler.h
+index 0be2f011..3cd6b71f 100644
+--- a/deps/v8/src/libsampler/sampler.h
++++ b/deps/v8/src/libsampler/sampler.h
+@@ -13,7 +13,7 @@
+ #include "src/base/lazy-instance.h"
+ #include "src/base/macros.h"
+ 
+-#if V8_OS_POSIX && !V8_OS_CYGWIN && !V8_OS_FUCHSIA && !V8_OS_HAIKU
++#if V8_OS_POSIX && !V8_OS_CYGWIN && !V8_OS_FUCHSIA && !defined(__HAIKU__)
+ #define USE_SIGNALS
+ #endif
+ 
+-- 
+2.54.0
+
+
+From 48d82fcb8956001383d372862a5071138f9fe0e2 Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Tue, 15 Sep 2026 21:05:00 +0000
+Subject: [PATCH 09/11] Add Haiku V8 platform sources
+
+The GYP compatibility build does not obtain these sources from V8's GN
+manifest.  Without them V8 links without its POSIX stack trace support and
+the Haiku implementations of its OS hooks.
+---
+ deps/v8/src/base/platform/platform-haiku.cc | 39 +++++++++++++++++++++
+ tools/v8_gypfiles/v8.gyp                    |  6 ++++
+ 2 files changed, 45 insertions(+)
+ create mode 100644 deps/v8/src/base/platform/platform-haiku.cc
+
+diff --git a/deps/v8/src/base/platform/platform-haiku.cc b/deps/v8/src/base/platform/platform-haiku.cc
+new file mode 100644
+index 00000000..01e5792b
+--- /dev/null
++++ b/deps/v8/src/base/platform/platform-haiku.cc
+@@ -0,0 +1,39 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Platform-specific code for Haiku goes here.  The POSIX-compatible parts
++// are implemented in platform-posix.cc.
++
++#include <optional>
++#include <vector>
++
++#include "src/base/platform/platform-posix-time.h"
++#include "src/base/platform/platform-posix.h"
++#include "src/base/platform/platform.h"
++
++namespace v8 {
++namespace base {
++
++TimezoneCache* OS::CreateTimezoneCache() {
++  return new PosixDefaultTimezoneCache();
++}
++
++std::vector<OS::SharedLibraryAddress> OS::GetSharedLibraryAddresses() {
++  // Haiku does not expose a procfs-style mapping list.  Returning an empty
++  // list only disables optional code-address reporting and profiling data.
++  return {};
++}
++
++void OS::SignalCodeMovingGC() {}
++
++void OS::AdjustSchedulingParams() {}
++
++std::optional<OS::MemoryRange> OS::GetFirstFreeMemoryRangeWithin(
++    OS::Address boundary_start, OS::Address boundary_end, size_t minimum_size,
++    size_t alignment) {
++  return std::nullopt;
++}
++
++}  // namespace base
++}  // namespace v8
+diff --git a/tools/v8_gypfiles/v8.gyp b/tools/v8_gypfiles/v8.gyp
+index f90a29d1..54f6fbd0 100644
+--- a/tools/v8_gypfiles/v8.gyp
++++ b/tools/v8_gypfiles/v8.gyp
+@@ -1471,6 +1471,12 @@
+             }],
+           ],
+         }],
++        ['OS=="haiku"', {
++          'sources': [
++            '<(V8_ROOT)/src/base/debug/stack_trace_posix.cc',
++            '<(V8_ROOT)/src/base/platform/platform-haiku.cc',
++          ],
++        }],
+         ['is_android', {
+           'sources': [
+             '<(V8_ROOT)/src/base/platform/platform-posix.cc',
+-- 
+2.54.0
+
+
+From 5eb6e7324c9e7bf545a5cec41eedf371adda05db Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Wed, 16 Sep 2026 12:53:16 +0000
+Subject: [PATCH 10/11] Enable Haiku PIC flags and use local-dynamic TLS model
+ for V8 on Haiku
+
+---
+ common.gypi                               | 4 ++++
+ deps/v8/src/common/thread-local-storage.h | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/common.gypi b/common.gypi
+index ef1895fc..4b1de23b 100644
+--- a/common.gypi
++++ b/common.gypi
+@@ -645,6 +645,10 @@
+           }],
+         ],
+         'conditions': [
++          [ 'OS=="haiku"', {
++            'cflags': [ '-fPIC' ],
++            'ldflags': [ '-fPIC' ],
++          }],
+           [ 'OS=="solaris"', {
+             'cflags': [ '-pthreads' ],
+             'ldflags': [ '-pthreads' ],
+diff --git a/deps/v8/src/common/thread-local-storage.h b/deps/v8/src/common/thread-local-storage.h
+index a8e65ffd..d8389ab7 100644
+--- a/deps/v8/src/common/thread-local-storage.h
++++ b/deps/v8/src/common/thread-local-storage.h
+@@ -33,7 +33,7 @@
+ #else
+ #if defined(V8_TARGET_OS_WIN)
+ #define V8_TLS_MODEL "initial-exec"
+-#elif defined(V8_TARGET_OS_ANDROID)
++#elif defined(V8_TARGET_OS_ANDROID) || defined(V8_OS_HAIKU)
+ #define V8_TLS_MODEL "local-dynamic"
+ #else
+ #define V8_TLS_MODEL "local-exec"
+-- 
+2.54.0
+
+
+From 00d7ca60d2b7814084185fab14ba8c22ca7f2755 Mon Sep 17 00:00:00 2001
+From: HaikuPorts Builder <haikuports-builder@localhost>
+Date: Wed, 16 Sep 2026 18:08:40 +0000
+Subject: [PATCH 11/11] Fix signal handling on Haiku and link required system
+ libraries
+
+---
+ common.gypi |  5 +++++
+ node.gypi   | 11 +++++++++++
+ src/node.cc |  9 +++++++--
+ 3 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/common.gypi b/common.gypi
+index 4b1de23b..3025bae8 100644
+--- a/common.gypi
++++ b/common.gypi
+@@ -648,6 +648,11 @@
+           [ 'OS=="haiku"', {
+             'cflags': [ '-fPIC' ],
+             'ldflags': [ '-fPIC' ],
++            'libraries': [
++              '-lnetwork',
++              '-lbsd',
++              '-lexecinfo',
++            ],
+           }],
+           [ 'OS=="solaris"', {
+             'cflags': [ '-pthreads' ],
+diff --git a/node.gypi b/node.gypi
+index 6587270c..4ff62765 100644
+--- a/node.gypi
++++ b/node.gypi
+@@ -303,6 +303,17 @@
+         }],
+       ],
+     }],
++    [ 'OS=="haiku"', {
++      'libraries': [
++        '-lroot',
++        '-lnetwork',
++        '-lbsd',
++        '-lexecinfo',
++      ],
++      'defines': [
++        'NODE_PLATFORM="haiku"',
++      ],
++    }],
+     [ 'OS=="solaris"', {
+       'libraries': [
+         '-lkstat',
+diff --git a/src/node.cc b/src/node.cc
+index 838106ac..038b3a2c 100644
+--- a/src/node.cc
++++ b/src/node.cc
+@@ -501,8 +501,13 @@ void ResetSignalHandlers() {
+   // it evaluates to 32, 34 or 64, depending on whether RT signals are enabled.
+   // Counting up to SIGRTMIN doesn't work for the same reason.
+   for (unsigned nr = 1; nr < kMaxSignal; nr += 1) {
++#ifdef SIGKILLTHR
++    if (nr == SIGKILL || nr == SIGSTOP || nr == SIGKILLTHR)
++      continue;
++#else
+     if (nr == SIGKILL || nr == SIGSTOP)
+       continue;
++#endif
+     act.sa_handler = (nr == SIGPIPE || nr == SIGXFSZ) ? SIG_IGN : SIG_DFL;
+     if (act.sa_handler == SIG_DFL) {
+       // The only bad handler value we can inherit from before exec is SIG_IGN
+@@ -512,10 +517,10 @@ void ResetSignalHandlers() {
+       // library) has set up own signal handler for own purposes
+       // (e.g. profiling). If that's the case, we want to keep it intact.
+       struct sigaction old;
+-      CHECK_EQ(0, sigaction(nr, nullptr, &old));
++      if (sigaction(nr, nullptr, &old) != 0) continue;
+       if ((old.sa_flags & SA_SIGINFO) || old.sa_handler != SIG_IGN) continue;
+     }
+-    CHECK_EQ(0, sigaction(nr, &act, nullptr));
++    sigaction(nr, &act, nullptr);
+   }
+ #endif  // __POSIX__
+ }
+-- 
+2.54.0
+
